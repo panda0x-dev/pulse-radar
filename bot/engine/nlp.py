@@ -284,11 +284,15 @@ def parse_user_text(
         comma_tokens = [t.strip() for t in re.split(r"[\s,]+", cleaned_raw) if t.strip()]
         if 2 <= len(comma_tokens) <= 8:
             if strict_group:
-                if (
-                    all(is_known_symbol(t, allow_ambiguous=True) for t in comma_tokens)
-                    and any(is_known_symbol(t, allow_ambiguous=False) for t in comma_tokens)
-                ):
-                    return QuoteIntent(raw_symbols=comma_tokens)
+                known_any = sum(1 for t in comma_tokens if is_known_symbol(t, allow_ambiguous=True))
+                known_unambig = sum(1 for t in comma_tokens if is_known_symbol(t, allow_ambiguous=False))
+                if all(_looks_like_symbol(t) for t in comma_tokens) and known_unambig >= 1:
+                    if (
+                        known_any == len(comma_tokens)
+                        or "," in cleaned_raw
+                        or (known_unambig >= 3 and (known_any / len(comma_tokens)) >= 0.6)
+                    ):
+                        return QuoteIntent(raw_symbols=comma_tokens)
             else:
                 if (
                     all(_looks_like_symbol(t) for t in comma_tokens)

@@ -22,7 +22,11 @@ CRYPTO_TICKERS: set[str] = {
     "ARB", "OP", "PEPE", "SHIB", "WIF", "BONK", "FET", "RNDR", "RENDER", "TAO",
     "INJ", "TIA", "SEI", "ENA", "WLD", "ZEC", "XLM", "HBAR", "FIL", "AAVE",
     "MKR", "CRV", "LDO", "PENDLE", "JUP", "PYTH", "PUMP", "BCH", "ETC", "ALGO",
-    "PAXG", "USDT",
+    "PAXG", "USDT", "CAKE", "KAS", "RUNE", "GRT", "IMX", "STX", "VET", "SAND",
+    "MANA", "AXS", "GALA", "CHZ", "FLOKI", "ICP", "QNT", "EGLD", "FLOW", "THETA",
+    "XTZ", "EOS", "NEO", "IOTA", "XMR", "DASH", "COMP", "SNX", "DYDX", "GMX",
+    "ENS", "1INCH", "SUSHI", "KAVA", "ROSE", "MINA", "CFX", "ONDO", "PENGU",
+    "TRUMP", "ZRO", "STRK", "EIGEN", "BERA", "OM", "VIRTUAL", "WLFI",
 }
 
 # Popular BIST tickers (BIST30 + BIST100 frequently tracked)
@@ -111,8 +115,9 @@ POPULAR_US_TICKERS: set[str] = {
 # They still work in DMs, /price, @mentions, $cashtags, and "<sym> fiyat/kaç",
 # but will not trigger on bare unaddressed group messages.
 GROUP_AMBIGUOUS_SYMBOLS: set[str] = {
-    "ADA", "APT", "ATOM", "DOT", "ETC", "FIL", "LINK", "LOGO",
-    "MAVI", "NEAR", "OP", "POL", "PUMP", "RENDER", "TON", "UNI",
+    "ADA", "APT", "ATOM", "COMP", "DASH", "DOT", "ETC", "FIL", "FLOW", "LINK",
+    "LOGO", "MANA", "MAVI", "MINA", "NEAR", "NEO", "OM", "OP", "POL", "PUMP",
+    "RENDER", "ROSE", "SAND", "SUSHI", "TON", "TRUMP", "UNI", "VIRTUAL",
 }
 
 # Known Yahoo symbol dot-to-dash fixes (e.g. BRK.B -> BRK-B)

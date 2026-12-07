@@ -251,6 +251,8 @@ async def run() -> None:
     bot_username = me.username or ""
     await bot.set_my_commands(BOT_COMMANDS)
 
+    existing_group_ids = {cid for cid in await db.list_all_chat_ids() if cid < 0}
+
     dp = Dispatcher()
     dp.include_router(
         build_router(
@@ -261,6 +263,7 @@ async def run() -> None:
             tz_name=settings.tz,
             enable_bist=settings.enable_bist,
             bot_username=bot_username,
+            authorized_group_ids=existing_group_ids,
         )
     )
 

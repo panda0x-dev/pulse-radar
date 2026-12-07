@@ -13,7 +13,9 @@ from bot.i18n import t
 from bot.providers.indicators import build_technical_snapshot, compute_atr_pct, compute_return_zscore, compute_rsi
 from bot.providers.models import AssetQuote, Candle
 from bot.symbols import has_explicit_symbol_syntax, is_known_symbol, resolve_symbol
-from bot.telegram_ui.handlers import extract_group_mention
+from types import SimpleNamespace
+from aiogram.types import Message
+from bot.telegram_ui.handlers import OwnerOnlyMiddleware, extract_group_mention
 
 
 class TestSymbols(unittest.TestCase):
@@ -156,6 +158,21 @@ class TestNLP(unittest.TestCase):
         self.assertEqual(parse_user_text("dolar kaç tl", strict_group=True), QuoteIntent(["dolar"]))
         self.assertEqual(parse_user_text("mavi fiyat", strict_group=True), QuoteIntent(["mavi"]))
         self.assertEqual(parse_user_text("btc eth sol", strict_group=True), QuoteIntent(["btc", "eth", "sol"]))
+        self.assertEqual(
+            parse_user_text("btc eth sol xrp bnb cake", strict_group=True),
+            QuoteIntent(["btc", "eth", "sol", "xrp", "bnb", "cake"]),
+        )
+        self.assertEqual(resolve_symbol("cake").canonical, "CAKEUSDT")
+        self.assertEqual(resolve_symbol("cake").market, "crypto")
+        self.assertEqual(
+            parse_user_text("btc eth sol xrp bnb newcoin", strict_group=True),
+            QuoteIntent(["btc", "eth", "sol", "xrp", "bnb", "newcoin"]),
+        )
+        self.assertEqual(
+            parse_user_text("btc, eth, cbrs", strict_group=True),
+            QuoteIntent(["btc", "eth", "cbrs"]),
+        )
+        self.assertIsNone(parse_user_text("btc eth aldim", strict_group=True))
         self.assertEqual(parse_user_text("$cbrs", strict_group=True), QuoteIntent(["$cbrs"]))
         self.assertEqual(parse_user_text("$mavi", strict_group=True), QuoteIntent(["$mavi"]))
 
@@ -291,6 +308,41 @@ class TestRadarDedup(unittest.IsolatedAsyncioTestCase):
 
             # 4. New candle AND major new move (>= 4% from last alerted price) -> allowed!
             self.assertTrue(await db.should_send_radar("WLFIUSDT", 0.0159, 2000))
+            await db.close()
+
+
+class TestGroupAccessMiddleware(unittest.IsolatedAsyncioTestCase):
+    async def test_group_members_allowed_once_group_authorized(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            db = Database(tmp.name)
+            await db.init()
+            mw = OwnerOnlyMiddleware({1001}, db=db)
+
+            called: list[int] = []
+
+            async def handler(event, _data):
+                called.append(event.from_user.id)
+                return "ok"
+
+            def make_msg(chat_id: int, user_id: int) -> Message:
+                return Message.model_construct(
+                    chat=SimpleNamespace(id=chat_id),
+                    from_user=SimpleNamespace(id=user_id),
+                )
+
+            # Stranger in DM is blocked
+            self.assertIsNone(await mw(handler, make_msg(2002, 2002), {}))
+            # Stranger in an unauthorized group is blocked
+            self.assertIsNone(await mw(handler, make_msg(-100999, 2002), {}))
+            # Owner interacts in group -> allowed and auto-authorizes the group
+            self.assertEqual(await mw(handler, make_msg(-100555, 1001), {}), "ok")
+            # Other member in the same group is now allowed
+            self.assertEqual(await mw(handler, make_msg(-100555, 2002), {}), "ok")
+            # Group ID is persisted so restarts keep it authorized
+            self.assertIn(-100555, await db.list_all_chat_ids())
+            # Other unauthorized group remains blocked
+            self.assertIsNone(await mw(handler, make_msg(-100999, 2002), {}))
+            self.assertEqual(called, [1001, 2002])
             await db.close()
 
 

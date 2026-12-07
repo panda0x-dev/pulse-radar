@@ -36,8 +36,15 @@ from bot.telegram_ui.keyboards import (
 
 
 class OwnerOnlyMiddleware(BaseMiddleware):
-    def __init__(self, allowed_chat_ids: set[int]) -> None:
+    def __init__(
+        self,
+        allowed_chat_ids: set[int],
+        db: Database | None = None,
+        authorized_group_ids: set[int] | None = None,
+    ) -> None:
         self.allowed_chat_ids = allowed_chat_ids
+        self.db = db
+        self.authorized_group_ids: set[int] = set(authorized_group_ids or set())
 
     async def __call__(
         self,
@@ -55,7 +62,16 @@ class OwnerOnlyMiddleware(BaseMiddleware):
         elif isinstance(event, CallbackQuery):
             chat_id = event.message.chat.id if (event.message and event.message.chat) else None
             user_id = event.from_user.id if event.from_user else None
-        if (chat_id not in self.allowed_chat_ids) and (user_id not in self.allowed_chat_ids):
+
+        is_owner = user_id in self.allowed_chat_ids
+        is_allowed_chat = (chat_id in self.allowed_chat_ids) or (chat_id in self.authorized_group_ids)
+
+        if is_owner and chat_id is not None and chat_id < 0 and chat_id not in self.authorized_group_ids:
+            self.authorized_group_ids.add(chat_id)
+            if self.db is not None:
+                await self.db.get_settings(chat_id)
+
+        if not is_allowed_chat and not is_owner:
             return None
         return await handler(event, data)
 
@@ -79,9 +95,10 @@ def build_router(
     tz_name: str = "UTC",
     enable_bist: bool = True,
     bot_username: str = "",
+    authorized_group_ids: set[int] | None = None,
 ) -> Router:
     router = Router()
-    mw = OwnerOnlyMiddleware(allowed_chat_ids)
+    mw = OwnerOnlyMiddleware(allowed_chat_ids, db=db, authorized_group_ids=authorized_group_ids)
     router.message.middleware(mw)
     router.callback_query.middleware(mw)
 
