@@ -31,21 +31,24 @@ def localize_display(quote: AssetQuote, lang: str = "en") -> str:
     return quote.display.replace("/USDT", "")
 
 
-def fmt_price(price: float, currency: str = "USD") -> str:
-    sym = "₺" if currency == "TRY" else ("$" if currency == "USD" else f"{currency} ")
+def _format_num(price: float) -> str:
     if price >= 1000:
-        num = f"{price:,.2f}"
-    elif price >= 1:
-        num = f"{price:,.3f}".rstrip("0").rstrip(".")
-        if "." not in num:
-            num += ".00"
-        elif len(num.split(".")[1]) == 1:
-            num += "0"
-    elif price >= 0.01:
-        num = f"{price:.4f}"
-    else:
-        num = f"{price:.6f}"
-    return f"{num} {sym}" if currency == "TRY" else f"{sym}{num}"
+        return f"{price:,.2f}"
+    if price >= 1:
+        int_part, dec_part = f"{price:,.3f}".rstrip("0").split(".")
+        return f"{int_part}.{dec_part.ljust(2, '0')}"
+    if price >= 0.01:
+        return f"{price:.4f}"
+    return f"{price:.6f}"
+
+
+def fmt_price(price: float, currency: str = "USD") -> str:
+    num = _format_num(price)
+    if currency == "TRY":
+        num = num.replace(",", "_").replace(".", ",").replace("_", ".")
+        return f"{num} ₺"
+    sym = "$" if currency == "USD" else f"{currency} "
+    return f"{sym}{num}"
 
 
 def fmt_pct(pct: float) -> str:
@@ -110,7 +113,8 @@ def format_multi_quotes(quotes: list[AssetQuote], missing: list[str], lang: str 
         disp = localize_display(q, lang)
         lines.append(f"<b>{disp}</b>  {fmt_price(q.price, q.currency)}  {fmt_pct(q.change_pct)}")
     if missing:
-        lines.append("\n<i>" + t(lang, "not_found_list", items=", ".join(missing)) + "</i>")
+        safe_missing = [html.escape(m) for m in missing]
+        lines.append("\n<i>" + t(lang, "not_found_list", items=", ".join(safe_missing)) + "</i>")
     return "\n".join(lines)
 
 
@@ -130,6 +134,7 @@ def format_triggered_alert(event: TriggeredAlertEvent, lang: str = "en") -> str:
     q = event.quote
     a = event.alert
     note = t(lang, "alert_note_line", note=html.escape(a.note)) if a.note else ""
+    reason = t(lang, event.reason_key, **event.reason_params) if event.reason_key else event.reason
     return t(
         lang,
         "alert_triggered",
@@ -138,7 +143,7 @@ def format_triggered_alert(event: TriggeredAlertEvent, lang: str = "en") -> str:
         price=fmt_price(q.price, q.currency),
         pct=fmt_pct_short(q.change_pct),
         cond=format_alert_condition(a, q.currency),
-        reason=event.reason,
+        reason=reason,
         note=note,
     )
 

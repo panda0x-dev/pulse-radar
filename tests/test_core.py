@@ -13,8 +13,15 @@ from bot.i18n import t
 from bot.providers.indicators import build_technical_snapshot, compute_atr_pct, compute_return_zscore, compute_rsi
 from bot.providers.models import AssetQuote, Candle
 from bot.symbols import has_explicit_symbol_syntax, is_known_symbol, resolve_symbol
+from dataclasses import replace
 from types import SimpleNamespace
+import aiosqlite
 from aiogram.types import Message
+from bot.engine.alerts import AlertEngine, TriggeredAlertEvent
+from bot.engine.radar import MarketAnomalyItem, MarketRadar, MarketRadarReport
+from bot.main import _matching_briefing_slot, _process_radar_cycle
+from bot.providers.yahoo import YahooProvider
+from bot.telegram_ui.formatters import fmt_price, format_multi_quotes, format_triggered_alert
 from bot.telegram_ui.handlers import OwnerOnlyMiddleware, extract_group_mention
 
 
@@ -344,6 +351,195 @@ class TestGroupAccessMiddleware(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await mw(handler, make_msg(-100999, 2002), {}))
             self.assertEqual(called, [1001, 2002])
             await db.close()
+
+
+class TestBugFixesAndHardening(unittest.IsolatedAsyncioTestCase):
+    async def test_regime_shock_cooldown_and_per_chat_isolation(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            db = Database(tmp.name)
+            await db.init()
+            self.assertTrue(await db.should_send_radar("REGIME_SHOCK", 0.0, 0, cooldown_seconds=14400, chat_id=101))
+            await db.record_radar_sent("REGIME_SHOCK", "regime_shock", 0.0, 0, chat_id=101)
+            # Within 4h cooldown: must be blocked for chat 101 even with price=0.0
+            self.assertFalse(await db.should_send_radar("REGIME_SHOCK", 0.0, 0, cooldown_seconds=14400, chat_id=101))
+            # Different chat is not blocked
+            self.assertTrue(await db.should_send_radar("REGIME_SHOCK", 0.0, 0, cooldown_seconds=14400, chat_id=202))
+            await db.close()
+
+    async def test_legacy_radar_history_migration(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            async with aiosqlite.connect(tmp.name) as conn:
+                await conn.execute(
+                    """
+                    CREATE TABLE radar_history (
+                        symbol TEXT PRIMARY KEY,
+                        kind TEXT NOT NULL,
+                        last_price REAL NOT NULL,
+                        last_candle_ts INTEGER NOT NULL DEFAULT 0,
+                        sent_at TEXT NOT NULL
+                    )
+                    """
+                )
+                await conn.execute(
+                    "INSERT INTO radar_history VALUES ('BTCUSDT', 'shock', 95000.0, 1000, ?)",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
+                await conn.commit()
+            db = Database(tmp.name)
+            await db.init()
+            # Migrated row belongs to chat_id=0 and blocks duplicate same-candle send
+            self.assertFalse(await db.should_send_radar("BTCUSDT", 95100.0, 1000, chat_id=0))
+            await db.close()
+
+    async def test_radar_cycle_marks_sent_only_after_successful_send(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            db = Database(tmp.name)
+            await db.init()
+            await db.update_settings(111, quiet_hours="", language="en", sensitivity="trader")
+
+            q = AssetQuote("SOLUSDT", "SOL/USDT", "crypto", 180.0, 7.5, 185.0, 165.0, 5e8, "USD", "binance")
+            snap = replace(build_technical_snapshot([], "1h"), last_candle_ts=5000)
+            item = MarketAnomalyItem(q, snap, "shock", "radar_lbl_shock_up", {"chg": "+7.5%"}, intensity=85.0)
+            report = MarketRadarReport(
+                btc_1h_pct=-3.5,
+                breadth_up=1,
+                breadth_down=25,
+                total_scanned=35,
+                regime_shock_key="radar_shock_down",
+                regime_shock_params={"btc": "-3.5%", "total": 35, "count": 25},
+                items=[item],
+            )
+
+            class FakeRadar(MarketRadar):
+                async def scan(self, include_bist: bool = True, for_alert: bool = False, check_dedup: bool = True):
+                    return report
+
+            radar = FakeRadar(prices=None, db=db)  # type: ignore[arg-type]
+
+            class FailingBot:
+                async def send_message(self, _cid, _text):
+                    raise RuntimeError("telegram down")
+
+            last_push: dict[int, float] = {}
+            await _process_radar_cycle(FailingBot(), db, radar, "UTC", False, last_push)  # type: ignore[arg-type]
+            # Send failed -> nothing marked sent!
+            self.assertTrue(await db.should_send_radar("REGIME_SHOCK", 0.0, 0, cooldown_seconds=14400, chat_id=111))
+            self.assertTrue(await db.should_send_radar("SOLUSDT", 180.0, 5000, chat_id=111))
+
+            sent_msgs: list[tuple[int, str]] = []
+
+            class OkBot:
+                async def send_message(self, cid, text):
+                    sent_msgs.append((cid, text))
+
+            await _process_radar_cycle(OkBot(), db, radar, "UTC", False, last_push)  # type: ignore[arg-type]
+            self.assertEqual(len(sent_msgs), 1)
+            # Now marked sent -> subsequent cycle blocked by cooldown!
+            self.assertFalse(await db.should_send_radar("REGIME_SHOCK", 0.0, 0, cooldown_seconds=14400, chat_id=111))
+            self.assertFalse(await db.should_send_radar("SOLUSDT", 180.0, 5000, chat_id=111))
+            await _process_radar_cycle(OkBot(), db, radar, "UTC", False, last_push)  # type: ignore[arg-type]
+            self.assertEqual(len(sent_msgs), 1)
+            await db.close()
+
+    async def test_watchlist_dead_symbol_deactivates_and_reactivates(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            db = Database(tmp.name)
+            await db.init()
+            await db.update_settings(101, quiet_hours="")
+            self.assertTrue(await db.add_watchlist(101, "DEADUSDT", "crypto"))
+
+            class NullPrices:
+                async def get_quote(self, _sym):
+                    return None
+
+            engine = AlertEngine(db=db, prices=NullPrices(), dead_threshold=2)  # type: ignore[arg-type]
+            res1 = await engine.scan_markets({"crypto"})
+            self.assertEqual(res1.dead_symbols, [])
+            res2 = await engine.scan_markets({"crypto"})
+            self.assertEqual(len(res2.dead_symbols), 1)
+            self.assertEqual(await db.get_watchlist(101), [])
+            # Re-adding reactivates cleanly
+            self.assertTrue(await db.add_watchlist(101, "DEADUSDT", "crypto"))
+            self.assertEqual(len(await db.get_watchlist(101)), 1)
+            await db.close()
+
+    def test_alert_reason_i18n_and_quiet_hours_tz(self) -> None:
+        now = datetime.now(timezone.utc)
+        q = AssetQuote("BTCUSDT", "BTC/USDT", "crypto", 96000.0, 4.5, 97000.0, 91000.0, 1e9, "USD", "binance")
+        alert = AlertRecord(
+            id=1, chat_id=123, symbol="BTCUSDT", market="crypto",
+            condition="above", target_value=95000.0, base_price=90000.0,
+            note="", active=True, muted_until=None, last_triggered_at=None,
+            last_triggered_price=None, cooldown_minutes=30, fail_count=0,
+            created_at=now.isoformat(),
+        )
+        fired_en, reason_en = evaluate_alert(alert, q, now, lang="en")
+        fired_tr, reason_tr = evaluate_alert(alert, q, now, lang="tr")
+        self.assertTrue(fired_en and fired_tr)
+        self.assertIn("Above target", reason_en)
+        self.assertIn("Hedef üstü", reason_tr)
+
+        ev = TriggeredAlertEvent(
+            alert=alert, quote=q, reason=reason_tr, is_one_shot=True,
+            reason_key="alert_reason_above", reason_params={"price": "96000", "target": "95000"},
+        )
+        self.assertIn("Above target", format_triggered_alert(ev, lang="en"))
+        self.assertIn("Hedef üstü", format_triggered_alert(ev, lang="tr"))
+
+        # 22:00 UTC is 01:00 Istanbul (+3) -> quiet in Istanbul, not quiet in UTC!
+        ts_utc = datetime(2026, 11, 28, 22, 0, tzinfo=timezone.utc)
+        self.assertFalse(is_quiet_hours("00:00-08:00", ts_utc, tz_name="UTC"))
+        self.assertTrue(is_quiet_hours("00:00-08:00", ts_utc, tz_name="Europe/Istanbul"))
+
+    def test_briefing_window_formatting_yahoo_and_nlp(self) -> None:
+        tz = ZoneInfo("Europe/Istanbul")
+        # Delayed 2 minutes past 09:30 -> still matches within 5-minute window
+        self.assertEqual(
+            _matching_briefing_slot(datetime(2026, 12, 11, 9, 32, tzinfo=tz), "09:30,18:15"),
+            "2026-12-11_09:30",
+        )
+        # Midnight wrap-around: 23:58 checked at 00:01 next day
+        self.assertEqual(
+            _matching_briefing_slot(datetime(2026, 12, 12, 0, 1, tzinfo=tz), "23:58"),
+            "2026-12-11_23:58",
+        )
+        self.assertIsNone(_matching_briefing_slot(datetime(2026, 12, 11, 10, 0, tzinfo=tz), "09:30,18:15"))
+
+        # TRY formatting + HTML escaping on missing symbols
+        self.assertEqual(fmt_price(1234.56, "TRY"), "1.234,56 ₺")
+        self.assertEqual(fmt_price(35.4, "TRY"), "35,40 ₺")
+        self.assertEqual(fmt_price(1234.56, "USD"), "$1,234.56")
+        q = AssetQuote("BTCUSDT", "BTC/USDT", "crypto", 95000.0, 2.0, None, None, None, "USD", "binance")
+        rendered = format_multi_quotes([q], ["<bad>"], lang="en")
+        self.assertIn("&lt;bad&gt;", rendered)
+        self.assertNotIn("<bad>", rendered)
+
+        # Yahoo prev_close: pre-market before today's bar vs intraday with today's bar
+        chart_premarket = {
+            "timestamp": [100000, 186400],  # yesterday = 186400
+            "indicators": {"quote": [{"close": [100.0, 105.0]}]},
+        }
+        self.assertEqual(
+            YahooProvider._resolve_prev_close({"regularMarketTime": 186400 + 25 * 3600}, chart_premarket),
+            105.0,
+        )
+        self.assertEqual(
+            YahooProvider._resolve_prev_close({"regularMarketTime": 186400 + 3600}, chart_premarket),
+            100.0,
+        )
+
+        # Radar cache separation by include_bist
+        radar = MarketRadar(prices=None)  # type: ignore[arg-type]
+        r_tr = MarketRadarReport(None, 0, 0, 0)
+        r_en = MarketRadarReport(None, 0, 0, 0)
+        radar._last_reports[True] = (1e12, r_tr)
+        radar._last_reports[False] = (1e12, r_en)
+        self.assertIs(radar.get_cached_report(include_bist=True), r_tr)
+        self.assertIs(radar.get_cached_report(include_bist=False), r_en)
+
+        # NLP multi-separator numbers
+        self.assertEqual(parse_user_text("btc 1.200.000 üstü"), AlertIntent("btc", "above", 1200000.0))
+        self.assertEqual(parse_user_text("btc above 1,200,000.50"), AlertIntent("btc", "above", 1200000.5))
 
 
 if __name__ == "__main__":

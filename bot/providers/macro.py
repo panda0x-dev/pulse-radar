@@ -4,8 +4,6 @@ import asyncio
 import time
 from dataclasses import dataclass
 
-import httpx
-
 from bot.i18n import t
 from bot.providers.models import AssetQuote
 from bot.providers.price_service import PriceService
@@ -29,14 +27,13 @@ class MacroService:
         if self._fng_cache and (time.monotonic() - self._fng_cache[0]) < 900:
             return self._fng_cache[1]
         try:
-            async with httpx.AsyncClient(timeout=6.0) as client:
-                r = await client.get("https://api.alternative.me/fng/?limit=1")
-                if r.status_code == 200:
-                    d = (r.json().get("data") or [{}])[0]
-                    val = int(d["value"])
-                    raw_cls = str(d.get("value_classification") or "")
-                    self._fng_cache = (time.monotonic(), (val, raw_cls))
-                    return val, raw_cls
+            r = await self.prices._client.get("https://api.alternative.me/fng/?limit=1", timeout=6.0)
+            if r.status_code == 200:
+                d = (r.json().get("data") or [{}])[0]
+                val = int(d["value"])
+                raw_cls = str(d.get("value_classification") or "")
+                self._fng_cache = (time.monotonic(), (val, raw_cls))
+                return val, raw_cls
         except Exception:
             pass
         return None, None

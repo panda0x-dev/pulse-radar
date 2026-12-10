@@ -88,7 +88,8 @@ class PriceService:
     async def _fetch_turkish_gold(self, resolved: ResolvedSymbol) -> AssetQuote | None:
         ons_res = resolve_symbol("ONS")
         usd_res = resolve_symbol("USDTRY")
-        assert ons_res and usd_res
+        if not ons_res or not usd_res:
+            return None
         ons_q, usd_q = await asyncio.gather(
             self.get_quote(ons_res.canonical),
             self.get_quote(usd_res.canonical),

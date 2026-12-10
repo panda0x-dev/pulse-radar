@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from bot.db import AlertRecord, Database, UserSettings, WatchlistItem
+from bot.i18n import t
 from bot.market_hours import is_market_open
 from bot.providers.models import AssetQuote, TechnicalSnapshot
 from bot.providers.price_service import PriceService
@@ -29,6 +31,8 @@ class TriggeredAlertEvent:
     quote: AssetQuote
     reason: str
     is_one_shot: bool
+    reason_key: str = ""
+    reason_params: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -66,8 +70,10 @@ def _parse_iso(ts: str | None) -> datetime | None:
         return None
 
 
-def is_quiet_hours(quiet_hours: str, now: datetime | None = None) -> bool:
-    """Return True if current Istanbul time falls inside quiet_hours like '00:00-08:00'."""
+def is_quiet_hours(
+    quiet_hours: str, now: datetime | None = None, tz_name: str = "Europe/Istanbul"
+) -> bool:
+    """Return True if current time in tz_name falls inside quiet_hours like '00:00-08:00'."""
     if not quiet_hours or "-" not in quiet_hours:
         return False
     try:
@@ -75,7 +81,11 @@ def is_quiet_hours(quiet_hours: str, now: datetime | None = None) -> bool:
         sh, sm = (int(x) for x in start_s.strip().split(":"))
         eh, em = (int(x) for x in end_s.strip().split(":"))
         start_t, end_t = time(sh, sm), time(eh, em)
-        now_t = (now or datetime.now(TZ_IST)).astimezone(TZ_IST).time()
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = TZ_IST
+        now_t = (now or datetime.now(tz)).astimezone(tz).time()
         if start_t <= end_t:
             return start_t <= now_t < end_t
         return now_t >= start_t or now_t < end_t
@@ -83,7 +93,43 @@ def is_quiet_hours(quiet_hours: str, now: datetime | None = None) -> bool:
         return False
 
 
-def evaluate_alert(alert: AlertRecord, quote: AssetQuote, now: datetime | None = None) -> tuple[bool, str]:
+def _alert_reason_spec(
+    alert: AlertRecord, price: float
+) -> tuple[bool, str, dict[str, str]]:
+    """Return (should_fire, i18n_key, i18n_params) for alert evaluation."""
+    cond = alert.condition
+    target = alert.target_value
+
+    if cond == "above":
+        if price >= target:
+            if alert.last_triggered_price is not None and alert.last_triggered_price >= target * (1 - HYSTERESIS_PCT):
+                return False, "", {}
+            return True, "alert_reason_above", {"price": f"{price:g}", "target": f"{target:g}"}
+        return False, "", {}
+
+    if cond == "below":
+        if price <= target:
+            if alert.last_triggered_price is not None and alert.last_triggered_price <= target * (1 + HYSTERESIS_PCT):
+                return False, "", {}
+            return True, "alert_reason_below", {"price": f"{price:g}", "target": f"{target:g}"}
+        return False, "", {}
+
+    if alert.base_price > 0:
+        pct_from_base = ((price - alert.base_price) / alert.base_price) * 100.0
+        if cond == "pct_up" and pct_from_base >= target:
+            return True, "alert_reason_pct_up", {"pct": f"{pct_from_base:.2f}", "target": f"{target:g}"}
+        if cond == "pct_down" and pct_from_base <= -target:
+            return True, "alert_reason_pct_down", {"pct": f"{pct_from_base:.2f}", "target": f"{target:g}"}
+        if cond == "pct_any" and abs(pct_from_base) >= target:
+            sign = "+" if pct_from_base >= 0 else ""
+            return True, "alert_reason_pct_any", {"sign": sign, "pct": f"{pct_from_base:.2f}", "target": f"{target:g}"}
+
+    return False, "", {}
+
+
+def evaluate_alert(
+    alert: AlertRecord, quote: AssetQuote, now: datetime | None = None, lang: str = "en"
+) -> tuple[bool, str]:
     """Check if an alert should trigger, applying mute, cooldown, and hysteresis."""
     now_dt = now or datetime.now(timezone.utc)
 
@@ -95,35 +141,10 @@ def evaluate_alert(alert: AlertRecord, quote: AssetQuote, now: datetime | None =
     if last_dt and now_dt < last_dt + timedelta(minutes=alert.cooldown_minutes):
         return False, ""
 
-    price = quote.price
-    cond = alert.condition
-    target = alert.target_value
-
-    if cond == "above":
-        if price >= target:
-            if alert.last_triggered_price is not None and alert.last_triggered_price >= target * (1 - HYSTERESIS_PCT):
-                return False, ""
-            return True, f"Hedef üstü ({price:g} ≥ {target:g})"
+    fired, key, params = _alert_reason_spec(alert, quote.price)
+    if not fired:
         return False, ""
-
-    if cond == "below":
-        if price <= target:
-            if alert.last_triggered_price is not None and alert.last_triggered_price <= target * (1 + HYSTERESIS_PCT):
-                return False, ""
-            return True, f"Hedef altı ({price:g} ≤ {target:g})"
-        return False, ""
-
-    if alert.base_price > 0:
-        pct_from_base = ((price - alert.base_price) / alert.base_price) * 100.0
-        if cond == "pct_up" and pct_from_base >= target:
-            return True, f"Son bazdan +%{pct_from_base:.2f} yükseldi (hedef +%{target:g}; yeni baz güncellendi)"
-        if cond == "pct_down" and pct_from_base <= -target:
-            return True, f"Son bazdan %{pct_from_base:.2f} düştü (hedef -%{target:g}; yeni baz güncellendi)"
-        if cond == "pct_any" and abs(pct_from_base) >= target:
-            sign = "+" if pct_from_base >= 0 else ""
-            return True, f"Son bazdan {sign}%{pct_from_base:.2f} hareket etti (hedef ±%{target:g}; yeni baz güncellendi)"
-
-    return False, ""
+    return True, t(lang, key, **params)
 
 
 def evaluate_anomaly(
@@ -132,11 +153,12 @@ def evaluate_anomaly(
     tech: TechnicalSnapshot,
     settings: UserSettings,
     now: datetime | None = None,
+    tz_name: str = "Europe/Istanbul",
 ) -> AnomalyEvent | None:
     """Detect fresh-bar (not stale 24h) ATR + Volume anomalies on watchlist items."""
     if not settings.anomaly_alerts_enabled:
         return None
-    if is_quiet_hours(settings.quiet_hours, now):
+    if is_quiet_hours(settings.quiet_hours, now, tz_name=tz_name):
         return None
 
     profile = SENSITIVITY_PROFILES.get(settings.sensitivity, SENSITIVITY_PROFILES["trader"])
@@ -172,10 +194,17 @@ def evaluate_anomaly(
 
 
 class AlertEngine:
-    def __init__(self, db: Database, prices: PriceService, dead_threshold: int = 5) -> None:
+    def __init__(
+        self,
+        db: Database,
+        prices: PriceService,
+        dead_threshold: int = 5,
+        tz_name: str = "Europe/Istanbul",
+    ) -> None:
         self.db = db
         self.prices = prices
         self.dead_threshold = dead_threshold
+        self.tz_name = tz_name
 
     async def scan_markets(self, markets: set[str]) -> ScanResult:
         now = datetime.now(timezone.utc)
@@ -186,6 +215,12 @@ class AlertEngine:
         triggered: list[TriggeredAlertEvent] = []
         anomalies: list[AnomalyEvent] = []
         dead_symbols: list[DeadSymbolEvent] = []
+        settings_cache: dict[int, UserSettings] = {}
+
+        async def _get_user_settings(cid: int) -> UserSettings:
+            if cid not in settings_cache:
+                settings_cache[cid] = await self.db.get_settings(cid)
+            return settings_cache[cid]
 
         # 1. Evaluate explicit alerts (always active, even during quiet hours)
         alerts = await self.db.get_active_alerts(open_markets)
@@ -202,32 +237,46 @@ class AlertEngine:
             if alert.fail_count > 0:
                 await self.db.update_alert_fail_count(alert.id, 0)
 
-            should_fire, reason = evaluate_alert(alert, quote, now)
+            s = await _get_user_settings(alert.chat_id)
+            muted_dt = _parse_iso(alert.muted_until)
+            if muted_dt and now < muted_dt:
+                continue
+            last_dt = _parse_iso(alert.last_triggered_at)
+            if last_dt and now < last_dt + timedelta(minutes=alert.cooldown_minutes):
+                continue
+
+            should_fire, reason_key, reason_params = _alert_reason_spec(alert, quote.price)
             if should_fire:
+                reason = t(s.language, reason_key, **reason_params)
                 is_one_shot = alert.condition in ("above", "below")
                 # Roll base_price on pct alerts so they never spam on flat prices!
                 await self.db.mark_alert_triggered(
                     alert.id, quote.price, deactivate=is_one_shot, roll_base=(not is_one_shot)
                 )
                 triggered.append(
-                    TriggeredAlertEvent(alert=alert, quote=quote, reason=reason, is_one_shot=is_one_shot)
+                    TriggeredAlertEvent(
+                        alert=alert,
+                        quote=quote,
+                        reason=reason,
+                        is_one_shot=is_one_shot,
+                        reason_key=reason_key,
+                        reason_params=reason_params,
+                    )
                 )
 
         # 2. Evaluate fresh-bar watchlist anomalies
         watchlist = [w for w in await self.db.get_all_watchlist() if w.market in open_markets]
-        settings_cache: dict[int, UserSettings] = {}
         for item in watchlist:
-            if item.chat_id not in settings_cache:
-                settings_cache[item.chat_id] = await self.db.get_settings(item.chat_id)
-            settings = settings_cache[item.chat_id]
-            if not settings.anomaly_alerts_enabled or is_quiet_hours(settings.quiet_hours, now):
+            settings = await _get_user_settings(item.chat_id)
+            if not settings.anomaly_alerts_enabled or is_quiet_hours(settings.quiet_hours, now, tz_name=self.tz_name):
                 continue
 
             quote = await self.prices.get_quote(item.symbol)
             if quote is None:
                 fails = item.fail_count + 1
                 await self.db.update_watchlist_fail_count(item.id, fails)
-                if fails == self.dead_threshold:
+                if fails >= self.dead_threshold:
+                    await self.db.deactivate_watchlist(item.id)
                     dead_symbols.append(DeadSymbolEvent(item.chat_id, item.symbol, "watchlist", item.id))
                 continue
 
@@ -238,7 +287,7 @@ class AlertEngine:
             if tech is None:
                 continue
 
-            event = evaluate_anomaly(item, quote, tech, settings, now)
+            event = evaluate_anomaly(item, quote, tech, settings, now, tz_name=self.tz_name)
             if event is not None:
                 await self.db.mark_watchlist_anomaly(item.id)
                 anomalies.append(event)

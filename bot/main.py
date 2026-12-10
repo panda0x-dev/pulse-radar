@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from aiohttp import web
@@ -122,6 +122,88 @@ async def _scanner_loop(
         await asyncio.sleep(interval_seconds)
 
 
+async def _process_radar_cycle(
+    bot: Bot,
+    db: Database,
+    radar: MarketRadar,
+    tz_name: str,
+    enable_bist: bool,
+    last_push_by_chat: dict[int, float],
+) -> None:
+    chat_ids = await db.list_all_chat_ids()
+    eligible = []
+    for cid in chat_ids:
+        s = await db.get_settings(cid)
+        if s.market_radar_enabled and not is_quiet_hours(s.quiet_hours, tz_name=tz_name):
+            eligible.append(s)
+    if not eligible:
+        return
+
+    any_tr = any(s.language == "tr" for s in eligible)
+    report = await radar.scan(include_bist=enable_bist and any_tr, for_alert=True, check_dedup=False)
+    if report.regime_shock_key is None and not report.items:
+        return
+
+    sent_any_symbols: set[str] = set()
+    sent_shock = False
+    now_mono = time.monotonic()
+    for s in eligible:
+        has_shock = (
+            report.regime_shock_key is not None
+            and await radar.should_alert_item(
+                "REGIME_SHOCK", 0.0, 0, cooldown_override=14400, chat_id=s.chat_id
+            )
+        )
+        # Respect calm pacing unless there is a true market-wide shock
+        last_p = last_push_by_chat.get(s.chat_id, 0.0)
+        if not has_shock and (now_mono - last_p) < GLOBAL_PUSH_PACING_SECONDS:
+            continue
+        min_intensity = SENSITIVITY_PUSH_FLOOR.get(s.sensitivity, 70.0)
+        inc_bist = enable_bist and (s.language == "tr")
+        strong_items = []
+        for it in report.items:
+            if it.intensity < min_intensity:
+                continue
+            if await radar.should_alert_item(
+                it.quote.symbol, it.quote.price, it.tech.last_candle_ts, chat_id=s.chat_id
+            ):
+                strong_items.append(it)
+        if not strong_items and not has_shock:
+            continue
+        filtered_report = type(report)(
+            btc_1h_pct=report.btc_1h_pct,
+            breadth_up=report.breadth_up,
+            breadth_down=report.breadth_down,
+            total_scanned=report.total_scanned,
+            regime_shock_key=report.regime_shock_key if has_shock else None,
+            regime_shock_params=report.regime_shock_params if has_shock else {},
+            items=strong_items,
+        )
+        visible = filter_radar_items(filtered_report, "all", include_bist=inc_bist)
+        if not visible and not has_shock:
+            continue
+        msg = format_radar_report(
+            filtered_report, "all", lang=s.language, tz_name=tz_name, include_bist=inc_bist, is_push=True
+        )
+        try:
+            await bot.send_message(s.chat_id, msg)
+        except Exception as exc:
+            logger.error("Failed sending radar report to %d: %s", s.chat_id, exc)
+            continue
+
+        last_push_by_chat[s.chat_id] = now_mono
+        if has_shock:
+            await radar.mark_sent("REGIME_SHOCK", "regime_shock", 0.0, 0, chat_id=s.chat_id)
+            sent_shock = True
+        for it in visible:
+            sent_any_symbols.add(it.quote.symbol)
+            await radar.mark_sent(
+                it.quote.symbol, it.kind, it.quote.price, it.tech.last_candle_ts, chat_id=s.chat_id
+            )
+    if sent_any_symbols or sent_shock:
+        logger.info("Radar push sent (shock=%s, items=%s)", sent_shock, sorted(sent_any_symbols))
+
+
 async def _radar_loop(
     bot: Bot,
     db: Database,
@@ -135,63 +217,31 @@ async def _radar_loop(
     await asyncio.sleep(30)
     while True:
         try:
-            chat_ids = await db.list_all_chat_ids()
-            eligible = []
-            for cid in chat_ids:
-                s = await db.get_settings(cid)
-                if s.market_radar_enabled and not is_quiet_hours(s.quiet_hours):
-                    eligible.append(s)
-            if eligible:
-                report = await radar.scan(include_bist=enable_bist, for_alert=True)
-                has_shock = (
-                    report.regime_shock_key is not None
-                    and await radar.should_alert_item("REGIME_SHOCK", 0.0, 0, cooldown_override=14400)
-                )
-                if has_shock or report.items:
-                    if has_shock:
-                        await radar.mark_sent("REGIME_SHOCK", "regime_shock", 0.0, 0)
-                    sent_any_symbols: set[str] = set()
-                    now_mono = time.monotonic()
-                    for s in eligible:
-                        # Respect calm pacing unless there is a true market-wide shock
-                        last_p = last_push_by_chat.get(s.chat_id, 0.0)
-                        if not has_shock and (now_mono - last_p) < GLOBAL_PUSH_PACING_SECONDS:
-                            continue
-                        min_intensity = SENSITIVITY_PUSH_FLOOR.get(s.sensitivity, 70.0)
-                        inc_bist = enable_bist and (s.language == "tr")
-                        strong_items = [it for it in report.items if it.intensity >= min_intensity]
-                        if not strong_items and not has_shock:
-                            continue
-                        filtered_report = type(report)(
-                            btc_1h_pct=report.btc_1h_pct,
-                            breadth_up=report.breadth_up,
-                            breadth_down=report.breadth_down,
-                            total_scanned=report.total_scanned,
-                            regime_shock_key=report.regime_shock_key if has_shock else None,
-                            regime_shock_params=report.regime_shock_params if has_shock else {},
-                            items=strong_items,
-                        )
-                        visible = filter_radar_items(filtered_report, "all", include_bist=inc_bist)
-                        if not visible and not has_shock:
-                            continue
-                        for it in visible:
-                            sent_any_symbols.add(it.quote.symbol)
-                            await radar.mark_sent(it.quote.symbol, it.kind, it.quote.price, it.tech.last_candle_ts)
-                        msg = format_radar_report(
-                            filtered_report, "all", lang=s.language, tz_name=tz_name, include_bist=inc_bist, is_push=True
-                        )
-                        try:
-                            await bot.send_message(s.chat_id, msg)
-                            last_push_by_chat[s.chat_id] = now_mono
-                        except Exception as exc:
-                            logger.error("Failed sending radar report to %d: %s", s.chat_id, exc)
-                    if sent_any_symbols or has_shock:
-                        logger.info("Radar push sent (shock=%s, items=%s)", has_shock, sorted(sent_any_symbols))
+            await _process_radar_cycle(bot, db, radar, tz_name, enable_bist, last_push_by_chat)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.exception("Error in market radar loop: %s", exc)
         await asyncio.sleep(interval_seconds)
+
+
+def _matching_briefing_slot(now: datetime, hours_csv: str, window_seconds: int = 300) -> str | None:
+    """Return 'YYYY-MM-DD_HH:MM' if now falls within window_seconds after any configured slot."""
+    for raw_h in hours_csv.split(","):
+        h_str = raw_h.strip()
+        if ":" not in h_str:
+            continue
+        try:
+            hh_s, mm_s = h_str.split(":", 1)
+            hh, mm = int(hh_s), int(mm_s)
+            slot_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        except ValueError:
+            continue
+        if slot_dt > now:
+            slot_dt -= timedelta(days=1)
+        if 0 <= (now - slot_dt).total_seconds() < window_seconds:
+            return f"{slot_dt.strftime('%Y-%m-%d')}_{hh:02d}:{mm:02d}"
+    return None
 
 
 async def _briefing_loop(
@@ -202,16 +252,13 @@ async def _briefing_loop(
     while True:
         try:
             now = datetime.now(tz)
-            hhmm = now.strftime("%H:%M")
-            date_str = now.strftime("%Y-%m-%d")
             for chat_id in await db.list_all_chat_ids():
-                s = await db.get_settings(chat_id)
-                if not s.briefing_enabled:
-                    continue
-                hours = [h.strip() for h in s.briefing_hours.split(",") if h.strip()]
-                if hhmm in hours:
-                    slot_key = f"{date_str}_{hhmm}"
-                    if not await db.was_briefing_sent(chat_id, slot_key):
+                try:
+                    s = await db.get_settings(chat_id)
+                    if not s.briefing_enabled:
+                        continue
+                    slot_key = _matching_briefing_slot(now, s.briefing_hours)
+                    if slot_key and not await db.was_briefing_sent(chat_id, slot_key):
                         text = await build_briefing_text(
                             db, prices, chat_id, tz_name=tz_name, radar=radar, only_if_noteworthy=True
                         )
@@ -221,6 +268,10 @@ async def _briefing_loop(
                         else:
                             logger.info("Scheduled pulse skipped for %d (%s: markets calm)", chat_id, slot_key)
                         await db.mark_briefing_sent(chat_id, slot_key)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error("Failed briefing for %d: %s", chat_id, exc)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -240,7 +291,9 @@ async def run() -> None:
         await db.get_settings(cid)
 
     prices = PriceService(cache_ttl_seconds=settings.cache_ttl_seconds)
-    engine = AlertEngine(db=db, prices=prices, dead_threshold=settings.dead_symbol_threshold)
+    engine = AlertEngine(
+        db=db, prices=prices, dead_threshold=settings.dead_symbol_threshold, tz_name=settings.tz
+    )
     radar = MarketRadar(prices=prices, db=db, cooldown_seconds=21600)
 
     bot = Bot(

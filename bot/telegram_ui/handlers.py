@@ -15,6 +15,7 @@ from bot.engine.nlp import AlertIntent, GreetingIntent, QuoteIntent, parse_user_
 from bot.engine.radar import MarketRadar
 from bot.i18n import t
 from bot.providers.price_service import PriceService
+from bot.symbols import resolve_symbol
 from bot.telegram_ui.formatters import (
     fmt_pct_short,
     fmt_price,
@@ -206,14 +207,14 @@ def build_router(
         s = await db.get_settings(message.chat.id)
         lang = s.language
         inc_bist = enable_bist and (lang == "tr")
-        cached = radar.get_cached_report(max_age_seconds=90)
+        cached = radar.get_cached_report(max_age_seconds=90, include_bist=inc_bist)
         if cached is not None:
             await message.answer(
                 format_radar_report(cached, "all", lang=lang, tz_name=tz_name, include_bist=inc_bist, is_push=False)
             )
             return
         wait_msg = await message.answer(t(lang, "radar_scanning"))
-        report = await radar.scan(include_bist=enable_bist, for_alert=False)
+        report = await radar.scan(include_bist=inc_bist, for_alert=False)
         await wait_msg.edit_text(
             format_radar_report(report, "all", lang=lang, tz_name=tz_name, include_bist=inc_bist, is_push=False)
         )
@@ -277,10 +278,15 @@ def build_router(
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2:
             return
-        q = await prices.get_quote(parts[1].strip())
-        sym = q.symbol if q else parts[1].strip().upper()
+        raw = parts[1].strip()
+        q = await prices.get_quote(raw)
+        if q:
+            sym = q.symbol
+        else:
+            res = resolve_symbol(raw)
+            sym = res.canonical if res else raw.upper()
         ok = await db.remove_watchlist(message.chat.id, sym)
-        await message.answer(f"Removed {sym}." if ok else "Not found.")
+        await message.answer(f"Removed {html.escape(sym)}." if ok else "Not found.")
 
     @router.message(Command("liste", "watchlist"))
     async def cmd_watchlist(message: Message) -> None:
@@ -311,11 +317,14 @@ def build_router(
     async def cb_settings(cb: CallbackQuery) -> None:
         if not cb.message:
             return
-        chat_id = cb.message.chat.id
         parts = (cb.data or "").split(":")
+        if len(parts) < 3:
+            await cb.answer()
+            return
+        chat_id = cb.message.chat.id
         s = await db.get_settings(chat_id)
         switched_lang = False
-        if parts[1] == "sens":
+        if parts[1] == "sens" and parts[2] in ("scalper", "trader", "investor"):
             s = await db.update_settings(chat_id, sensitivity=parts[2])
         elif parts[1] == "toggle":
             if parts[2] == "radar":
@@ -329,6 +338,9 @@ def build_router(
                 new_lang = "en" if s.language == "tr" else "tr"
                 s = await db.update_settings(chat_id, language=new_lang)
                 switched_lang = True
+        else:
+            await cb.answer()
+            return
         await cb.message.edit_text(format_settings(s), reply_markup=settings_keyboard(s))
         if switched_lang:
             await cb.answer(t(s.language, "lang_switched"))

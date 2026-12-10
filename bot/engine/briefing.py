@@ -33,11 +33,12 @@ async def build_briefing_text(
     radar_inst = radar or MarketRadar(prices)
     pulse_syms = PULSE_TR if lang == "tr" else PULSE_EN
 
-    cached_radar = radar_inst.get_cached_report(max_age_seconds=90)
+    inc_bist = (lang == "tr")
+    cached_radar = radar_inst.get_cached_report(max_age_seconds=90, include_bist=inc_bist)
     radar_coro = (
         asyncio.sleep(0, result=cached_radar)
         if cached_radar is not None
-        else radar_inst.scan(include_bist=(lang == "tr"), for_alert=False)
+        else radar_inst.scan(include_bist=inc_bist, for_alert=False)
     )
 
     macro, pulse_quotes, radar_report = await asyncio.gather(

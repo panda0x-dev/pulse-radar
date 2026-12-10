@@ -52,7 +52,7 @@ def compute_atr_pct(candles: list[Candle], period: int = 14) -> float | None:
 def compute_volume_ratio(candles: list[Candle], lookback: int = 20) -> float | None:
     if len(candles) < 5:
         return None
-    # Use last completed candle if current candle has tiny partial volume
+    # Compare the stronger of current vs last completed bar against prior lookback average
     recent = candles[-1]
     prev_slice = candles[-(lookback + 1) : -1]
     vols = [c.volume for c in prev_slice if c.volume > 0]

@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS watchlist (
     chat_id INTEGER NOT NULL,
     symbol TEXT NOT NULL,
     market TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
     last_anomaly_at TEXT,
     fail_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -106,11 +107,13 @@ CREATE TABLE IF NOT EXISTS briefing_log (
 );
 
 CREATE TABLE IF NOT EXISTS radar_history (
-    symbol TEXT PRIMARY KEY,
+    chat_id INTEGER NOT NULL DEFAULT 0,
+    symbol TEXT NOT NULL,
     kind TEXT NOT NULL,
     last_price REAL NOT NULL,
     last_candle_ts INTEGER NOT NULL DEFAULT 0,
-    sent_at TEXT NOT NULL
+    sent_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, symbol)
 );
 
 CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(active, market);
@@ -149,6 +152,32 @@ class Database:
         if "language" not in cols:
             await self._conn.execute(
                 f"ALTER TABLE user_settings ADD COLUMN language TEXT NOT NULL DEFAULT '{self.default_language}'"
+            )
+        cur = await self._conn.execute("PRAGMA table_info(watchlist)")
+        wl_cols = {row["name"] for row in await cur.fetchall()}
+        if "active" not in wl_cols:
+            await self._conn.execute(
+                "ALTER TABLE watchlist ADD COLUMN active INTEGER NOT NULL DEFAULT 1"
+            )
+        cur = await self._conn.execute("PRAGMA table_info(radar_history)")
+        rh_cols = {row["name"] for row in await cur.fetchall()}
+        if "chat_id" not in rh_cols:
+            await self._conn.executescript(
+                """
+                CREATE TABLE radar_history_new (
+                    chat_id INTEGER NOT NULL DEFAULT 0,
+                    symbol TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    last_price REAL NOT NULL,
+                    last_candle_ts INTEGER NOT NULL DEFAULT 0,
+                    sent_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, symbol)
+                );
+                INSERT INTO radar_history_new (chat_id, symbol, kind, last_price, last_candle_ts, sent_at)
+                SELECT 0, symbol, kind, last_price, last_candle_ts, sent_at FROM radar_history;
+                DROP TABLE radar_history;
+                ALTER TABLE radar_history_new RENAME TO radar_history;
+                """
             )
         await self._conn.commit()
 
@@ -235,7 +264,12 @@ class Database:
             await self.conn.commit()
             return True
         except aiosqlite.IntegrityError:
-            return False
+            cur = await self.conn.execute(
+                "UPDATE watchlist SET active = 1, fail_count = 0 WHERE chat_id = ? AND symbol = ? AND active = 0",
+                (chat_id, symbol),
+            )
+            await self.conn.commit()
+            return cur.rowcount > 0
 
     async def remove_watchlist(self, chat_id: int, symbol: str) -> bool:
         cur = await self.conn.execute(
@@ -247,7 +281,7 @@ class Database:
 
     async def get_watchlist(self, chat_id: int) -> list[WatchlistItem]:
         cur = await self.conn.execute(
-            "SELECT * FROM watchlist WHERE chat_id = ? ORDER BY market, symbol",
+            "SELECT * FROM watchlist WHERE chat_id = ? AND active = 1 ORDER BY market, symbol",
             (chat_id,),
         )
         rows = await cur.fetchall()
@@ -265,7 +299,7 @@ class Database:
         ]
 
     async def get_all_watchlist(self) -> list[WatchlistItem]:
-        cur = await self.conn.execute("SELECT * FROM watchlist ORDER BY chat_id, market, symbol")
+        cur = await self.conn.execute("SELECT * FROM watchlist WHERE active = 1 ORDER BY chat_id, market, symbol")
         rows = await cur.fetchall()
         return [
             WatchlistItem(
@@ -282,10 +316,14 @@ class Database:
 
     async def is_in_watchlist(self, chat_id: int, symbol: str) -> bool:
         cur = await self.conn.execute(
-            "SELECT 1 FROM watchlist WHERE chat_id = ? AND symbol = ?",
+            "SELECT 1 FROM watchlist WHERE chat_id = ? AND symbol = ? AND active = 1",
             (chat_id, symbol),
         )
         return (await cur.fetchone()) is not None
+
+    async def deactivate_watchlist(self, item_id: int) -> None:
+        await self.conn.execute("UPDATE watchlist SET active = 0 WHERE id = ?", (item_id,))
+        await self.conn.commit()
 
     async def mark_watchlist_anomaly(self, item_id: int) -> None:
         await self.conn.execute(
@@ -424,11 +462,12 @@ class Database:
         candle_ts: int,
         cooldown_seconds: int = 21600,  # 6 hours default
         min_price_delta_pct: float = 4.0,
+        chat_id: int = 0,
     ) -> bool:
         """Prevent duplicate radar spam across cycles and container restarts."""
         cur = await self.conn.execute(
-            "SELECT last_price, last_candle_ts, sent_at FROM radar_history WHERE symbol = ?",
-            (symbol,),
+            "SELECT last_price, last_candle_ts, sent_at FROM radar_history WHERE chat_id = ? AND symbol = ?",
+            (chat_id, symbol),
         )
         row = await cur.fetchone()
         if row is None:
@@ -448,30 +487,33 @@ class Database:
         if candle_ts > 0 and candle_ts == last_ts:
             return False
 
-        # Compute price delta since last alert
-        delta_pct = abs((price - last_price) / last_price) * 100.0 if (last_price > 0 and price > 0) else 100.0
+        has_valid_prices = last_price > 0 and price > 0
+        delta_pct = abs((price - last_price) / last_price) * 100.0 if has_valid_prices else 0.0
 
-        # Inside cooldown window: only allow if there is a major NEW price move (>= 4%)
+        # Inside cooldown window: non-priced events (e.g. REGIME_SHOCK with price=0) strictly obey cooldown;
+        # priced assets only bypass if there is a major NEW price move (>= 4%).
         if elapsed < cooldown_seconds:
-            return delta_pct >= min_price_delta_pct
+            return has_valid_prices and delta_pct >= min_price_delta_pct
 
         # Even after cooldown expires, don't spam if price is still sitting at the exact same level (< 2%)
-        if last_price > 0 and price > 0 and delta_pct < 2.0:
+        if has_valid_prices and delta_pct < 2.0:
             return False
         return True
 
-    async def record_radar_sent(self, symbol: str, kind: str, price: float, candle_ts: int) -> None:
+    async def record_radar_sent(
+        self, symbol: str, kind: str, price: float, candle_ts: int, chat_id: int = 0
+    ) -> None:
         await self.conn.execute(
             """
-            INSERT INTO radar_history (symbol, kind, last_price, last_candle_ts, sent_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(symbol) DO UPDATE SET
+            INSERT INTO radar_history (chat_id, symbol, kind, last_price, last_candle_ts, sent_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, symbol) DO UPDATE SET
                 kind = excluded.kind,
                 last_price = excluded.last_price,
                 last_candle_ts = excluded.last_candle_ts,
                 sent_at = excluded.sent_at
             """,
-            (symbol, kind, price, candle_ts, _utcnow()),
+            (chat_id, symbol, kind, price, candle_ts, _utcnow()),
         )
         await self.conn.commit()
 

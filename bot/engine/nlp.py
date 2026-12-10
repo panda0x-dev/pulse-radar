@@ -75,7 +75,7 @@ PRE_NUM_WORDS = (
 )
 
 _STANDALONE_NUM_RE = re.compile(
-    r"^(?P<op>[<>])?(?P<sign>[+-])?(?P<pre>[$₺%])?(?P<num>\d+(?:[.,]\d+)?)(?P<post>[%$₺])?$"
+    r"^(?P<op>[<>])?(?P<sign>[+-])?(?P<pre>[$₺%])?(?P<num>\d+(?:[.,]\d+)*)(?P<post>[%$₺])?$"
 )
 
 
@@ -89,7 +89,14 @@ def _parse_number(token: str) -> tuple[float | None, bool, str | None]:
         sign = "-"
     cleaned = s.replace("%", "").replace("+", "").replace("-", "").replace("$", "").replace("₺", "").strip()
     if "." in cleaned and "," in cleaned:
-        cleaned = cleaned.replace(".", "").replace(",", ".")
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif cleaned.count(".") > 1:
+        cleaned = cleaned.replace(".", "")
+    elif cleaned.count(",") > 1:
+        cleaned = cleaned.replace(",", "")
     elif "," in cleaned:
         cleaned = cleaned.replace(",", ".")
     elif cleaned.count(".") == 1:

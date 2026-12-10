@@ -165,29 +165,46 @@ class MarketRadar:
         self.prices = prices
         self.db = db
         self._cooldown = cooldown_seconds
-        self._last_sent: dict[str, float] = {}
-        self._last_report: tuple[float, MarketRadarReport] | None = None
+        self._last_sent: dict[tuple[int, str], float] = {}
+        self._last_reports: dict[bool, tuple[float, MarketRadarReport]] = {}
 
-    def get_cached_report(self, max_age_seconds: int = 120) -> MarketRadarReport | None:
-        if self._last_report and (time.monotonic() - self._last_report[0]) <= max_age_seconds:
-            return self._last_report[1]
+    def get_cached_report(
+        self, max_age_seconds: int = 120, include_bist: bool = True
+    ) -> MarketRadarReport | None:
+        entry = self._last_reports.get(include_bist)
+        if entry and (time.monotonic() - entry[0]) <= max_age_seconds:
+            return entry[1]
         return None
 
     async def should_alert_item(
-        self, symbol: str, price: float, candle_ts: int, cooldown_override: int | None = None
+        self,
+        symbol: str,
+        price: float,
+        candle_ts: int,
+        cooldown_override: int | None = None,
+        chat_id: int = 0,
     ) -> bool:
         cd = cooldown_override or self._cooldown
         if self.db is not None:
-            return await self.db.should_send_radar(symbol, price, candle_ts, cooldown_seconds=cd)
-        last = self._last_sent.get(symbol)
+            return await self.db.should_send_radar(symbol, price, candle_ts, cooldown_seconds=cd, chat_id=chat_id)
+        last = self._last_sent.get((chat_id, symbol))
         return last is None or (time.monotonic() - last) >= cd
 
-    async def mark_sent(self, symbol: str, kind: str = "anomaly", price: float = 0.0, candle_ts: int = 0) -> None:
-        self._last_sent[symbol] = time.monotonic()
+    async def mark_sent(
+        self,
+        symbol: str,
+        kind: str = "anomaly",
+        price: float = 0.0,
+        candle_ts: int = 0,
+        chat_id: int = 0,
+    ) -> None:
+        self._last_sent[(chat_id, symbol)] = time.monotonic()
         if self.db is not None:
-            await self.db.record_radar_sent(symbol, kind, price, candle_ts)
+            await self.db.record_radar_sent(symbol, kind, price, candle_ts, chat_id=chat_id)
 
-    async def scan(self, include_bist: bool = True, for_alert: bool = False) -> MarketRadarReport:
+    async def scan(
+        self, include_bist: bool = True, for_alert: bool = False, check_dedup: bool = True
+    ) -> MarketRadarReport:
         top_crypto = await self.prices.binance.get_top_usdt_tickers(min_quote_volume_usd=10_000_000.0, limit=35)
 
         async def _analyze_crypto(q: AssetQuote) -> tuple[AssetQuote, TechnicalSnapshot | None]:
@@ -232,7 +249,7 @@ class MarketRadar:
         for q, snap in crypto_results:
             if not snap:
                 continue
-            if for_alert and not await self.should_alert_item(q.symbol, q.price, snap.last_candle_ts):
+            if for_alert and check_dedup and not await self.should_alert_item(q.symbol, q.price, snap.last_candle_ts):
                 continue
             verdict = evaluate_self_calibrating_impact(
                 snap, for_alert=for_alert, btc_calm=btc_calm, is_btc=(q.symbol == "BTCUSDT")
@@ -258,7 +275,7 @@ class MarketRadar:
             for q, snap in bist_results:
                 if not q or not snap:
                     continue
-                if for_alert and not await self.should_alert_item(q.symbol, q.price, snap.last_candle_ts):
+                if for_alert and check_dedup and not await self.should_alert_item(q.symbol, q.price, snap.last_candle_ts):
                     continue
                 verdict = evaluate_self_calibrating_impact(snap, for_alert=for_alert)
                 if verdict:
@@ -278,7 +295,7 @@ class MarketRadar:
             us_results = await asyncio.gather(*(_analyze_us(q) for q in us_actives))
             for q, snap in us_results:
                 ts = snap.last_candle_ts if snap else 0
-                if for_alert and not await self.should_alert_item(q.symbol, q.price, ts):
+                if for_alert and check_dedup and not await self.should_alert_item(q.symbol, q.price, ts):
                     continue
                 verdict = evaluate_self_calibrating_impact(snap, for_alert=for_alert) if snap else None
                 if verdict:
@@ -311,7 +328,7 @@ class MarketRadar:
                 if not q:
                     continue
                 ts = snap.last_candle_ts if snap else 0
-                if for_alert and not await self.should_alert_item(q.symbol, q.price, ts):
+                if for_alert and check_dedup and not await self.should_alert_item(q.symbol, q.price, ts):
                     continue
                 verdict = evaluate_self_calibrating_impact(snap, for_alert=for_alert) if snap else None
                 if verdict:
@@ -329,7 +346,7 @@ class MarketRadar:
         # 5. VIX panic spike (only when US market is open during autonomous alerts)
         if not for_alert or is_market_open("us"):
             vix_q = await self.prices.get_quote("VIX")
-            if vix_q and vix_q.change_pct >= 10.0 and (not for_alert or await self.should_alert_item("^VIX", vix_q.price, 0)):
+            if vix_q and vix_q.change_pct >= 10.0 and (not for_alert or not check_dedup or await self.should_alert_item("^VIX", vix_q.price, 0)):
                 items.append(
                     MarketAnomalyItem(
                         vix_q, build_technical_snapshot([], "1h"), "macro",
@@ -360,5 +377,5 @@ class MarketRadar:
             items=top_items,
         )
         if not for_alert:
-            self._last_report = (time.monotonic(), report)
+            self._last_reports[include_bist] = (time.monotonic(), report)
         return report

@@ -67,11 +67,7 @@ class YahooProvider:
             return None
         price_f = float(price)
 
-        prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
-        quote_series = ((chart.get("indicators") or {}).get("quote") or [{}])[0]
-        closes = [c for c in (quote_series.get("close") or []) if c is not None]
-        if len(closes) >= 2:
-            prev_close = closes[-2]
+        prev_close = self._resolve_prev_close(meta, chart)
 
         change_pct = 0.0
         if prev_close and float(prev_close) > 0:
@@ -95,6 +91,25 @@ class YahooProvider:
             source="yahoo",
             fetched_at=datetime.now(timezone.utc),
         )
+
+    @staticmethod
+    def _resolve_prev_close(meta: dict, chart: dict) -> float | None:
+        prev = meta.get("previousClose")
+        if prev and float(prev) > 0:
+            return float(prev)
+        timestamps = chart.get("timestamp") or []
+        quote_series = ((chart.get("indicators") or {}).get("quote") or [{}])[0]
+        raw_closes = quote_series.get("close") or []
+        valid = [(int(ts), float(c)) for ts, c in zip(timestamps, raw_closes) if ts is not None and c is not None]
+        reg_time = meta.get("regularMarketTime")
+        if valid:
+            if reg_time and (int(reg_time) - valid[-1][0]) > 20 * 3600:
+                return valid[-1][1]
+            if len(valid) >= 2:
+                return valid[-2][1]
+            return valid[-1][1]
+        chart_prev = meta.get("chartPreviousClose")
+        return float(chart_prev) if chart_prev else None
 
     async def get_candles(
         self, resolved: ResolvedSymbol, interval: str = "1h", range_: str = "1mo"
